@@ -1,0 +1,12 @@
+[project]
+name = "benmark-problems"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "jinja2>=3.1.6",
+    "openpyxl>=3.1.5",
+    "pandas>=3.0.3",
+    "pillow>=12.2.0",
+]

@@ -1,0 +1,1576 @@
+# -*- coding: mbcs -*-
+from abaqus import *
+from abaqusConstants import *
+from part import *
+from material import *
+from section import *
+from assembly import *
+from step import *
+from load import *
+from mesh import *
+from job import *
+import regionToolset
+import os
+
+# ==========================================
+# 1. 创建模型与框架几何
+# ==========================================
+Mdb()
+model = mdb.models['Model-1']
+# 指派动态生成的工作目录
+os.chdir(r"{{ work_dir }}")
+
+# 几何参数定义 (单位: mm)
+L_span = 10972.8  # 每跨跨度 36 ft
+H_story = 3048.0  # 每层层高 10 ft
+span_count = 2  # 跨数
+story_count = 3  # 层数
+
+# 创建草图
+s = model.ConstrainedSketch(name='__profile__', sheetSize=40000.0)
+
+# 利用循环绘制框架
+for i in range(story_count):
+    y_bottom = i * H_story
+    y_top = (i + 1) * H_story
+
+    # 绘制当前层的柱子
+    for j in range(span_count + 1):
+        x = j * L_span
+        s.Line(point1=(x, y_bottom), point2=(x, y_top))
+
+    # 绘制当前层的梁
+    for j in range(span_count):
+        x_left = j * L_span
+        x_right = (j + 1) * L_span
+        s.Line(point1=(x_left, y_top), point2=(x_right, y_top))
+
+# 生成二维可变形部件 (Wire)
+p = model.Part(name='Frame', dimensionality=TWO_D_PLANAR, type=DEFORMABLE_BODY)
+p.BaseWire(sketch=s)
+
+# 删除草图并显示部件
+del model.sketches['__profile__']
+session.viewports['Viewport: 1'].setValues(displayedObject=p)
+
+# 创建框架材料
+mdb.models['Model-1'].Material(name='Material')
+mdb.models['Model-1'].materials['Material'].Density(table=((7.85e-09, ), ))
+mdb.models['Model-1'].materials['Material'].Elastic(table=((199948.0, 0.3), ))
+# mdb.models['Model-1'].materials['Material'].Plastic(table=((248.21, 0.0), ))
+
+# ==========================================
+# 2. 读取 CSV 并批量创建截面
+# ==========================================
+file_path = r"F:\projects\PyChramProjects\benmark_problems\bay2_story_3_frame\abaqus_I_profile_data.csv"
+success_count = 0
+
+if not os.path.exists(file_path):
+    print("Error: The file does not exist at " + file_path)
+else:
+    try:
+        with open(file_path, 'r') as f:
+            for line in f:
+                line = line.strip()
+
+                # 跳过空行、注释或表头
+                if not line or line.startswith('#') or 'Designation' in line:
+                    continue
+
+                # 兼容逗号和制表符分隔
+                clean_line = line.replace('\t', ',')
+                parts = [p.strip() for p in clean_line.split(',') if p.strip()]
+
+                # 如果不是逗号分隔，尝试用空格分隔
+                if len(parts) < 6:
+                    parts = line.split()
+
+                # 数据现在至少包含6列 (Index, Designation, d, tw, bf, tf)
+                if len(parts) >= 6:
+                    name = parts[1]  # <--- Designation 移到了第1位
+
+                    try:
+                        # 提取英制尺寸并转换为 mm
+                        d_in = float(parts[2])
+                        tw_in = float(parts[3])
+                        bf_in = float(parts[4])
+                        tf_in = float(parts[5])
+
+                        h = d_in * 25.4
+                        l = h / 2.0
+                        b1 = bf_in * 25.4
+                        b2 = bf_in * 25.4
+                        t1 = tf_in * 25.4
+                        t2 = tf_in * 25.4
+                        t3 = tw_in * 25.4
+
+                        # 创建 I-Profile
+                        model.IProfile(name=name, l=l, h=h, b1=b1, b2=b2, t1=t1, t2=t2, t3=t3)
+                        success_count += 1
+
+                    except Exception as e:
+                        print("Failed to create profile: " + name + " | Error: " + str(e))
+
+        print("Success! Created " + str(success_count) + " W-shape profiles.")
+
+    except Exception as e:
+        print("Failed to read the file. Error: " + str(e))
+
+# ==========================================
+# 3. 梁柱截面与边界条件指派
+# ==========================================
+mdb.models['Model-1'].BeamSection(name='Beam', integration=DURING_ANALYSIS,
+    poissonRatio=0.0, profile='{{ beam_profile }}', material='Material',
+    temperatureVar=LINEAR, consistentMassMatrix=False)
+mdb.models['Model-1'].BeamSection(name='Column', integration=DURING_ANALYSIS,
+    poissonRatio=0.0, profile='{{ column_profile }}', material='Material',
+    temperatureVar=LINEAR, consistentMassMatrix=False)
+
+# 指派截面
+p = mdb.models['Model-1'].parts['Frame']
+e = p.edges
+edges = e.findAt(((0.0, 762.0, 0.0), ), ((10972.8, 3810.0, 0.0), ), ((0.0,
+    3810.0, 0.0), ), ((10972.8, 762.0, 0.0), ), ((21945.6, 6858.0, 0.0), ), ((
+    10972.8, 6858.0, 0.0), ), ((0.0, 6858.0, 0.0), ), ((21945.6, 762.0, 0.0),
+    ), ((21945.6, 3810.0, 0.0), ))
+region = p.Set(edges=edges, name='Column')
+p = mdb.models['Model-1'].parts['Frame']
+p.SectionAssignment(region=region, sectionName='Column', offset=0.0,
+    offsetType=MIDDLE_SURFACE, offsetField='',
+    thicknessAssignment=FROM_SECTION)
+
+edges = e.findAt(((2743.2, 3048.0, 0.0), ), ((2743.2, 6096.0, 0.0), ), ((
+    13716.0, 3048.0, 0.0), ), ((13716.0, 6096.0, 0.0), ), ((13716.0, 9144.0,
+    0.0), ), ((2743.2, 9144.0, 0.0), ))
+region = p.Set(edges=edges, name='Beam')
+p = mdb.models['Model-1'].parts['Frame']
+p.SectionAssignment(region=region, sectionName='Beam', offset=0.0,
+    offsetType=MIDDLE_SURFACE, offsetField='',
+    thicknessAssignment=FROM_SECTION)
+
+# 指派截面方向
+region=p.sets['Beam']
+p = mdb.models['Model-1'].parts['Frame']
+p.assignBeamSectionOrientation(region=region, method=N1_COSINES, n1=(0.0, 0.0, -1.0))
+region=p.sets['Column']
+p.assignBeamSectionOrientation(region=region, method=N1_COSINES, n1=(0.0, 0.0, -1.0))
+
+# 划分网格
+p.seedPart(size=200.0, deviationFactor=0.1, minSizeFactor=0.1)
+p.generateMesh()
+
+# 导入装配
+a = mdb.models['Model-1'].rootAssembly
+a.DatumCsysByDefault(CARTESIAN)
+p = mdb.models['Model-1'].parts['Frame']
+a.Instance(name='Frame-1', part=p, dependent=ON)
+
+# 创建分析步
+mdb.models['Model-1'].StaticStep(name='Step-1', previous='Initial',
+    maxNumInc=100000, initialInc=0.001, maxInc=1.0)
+
+# 修改场变量
+field_output_variables = (
+    'SF', )
+
+try:
+    model.fieldOutputRequests['F-Output-1'].setValues(
+        variables=field_output_variables)
+except (AttributeError, KeyError):
+    model.FieldOutputRequest(
+        name='F-Output-1',
+        createStepName='Step-1',
+        variables=field_output_variables)
+
+try:
+    model.FieldOutputRequest(
+        name='U-Output-1',
+        createStepName='Step-1',
+        variables=('U', ))
+except Exception as e:
+    print("Warning: failed to create U field output request: " + str(e))
+
+# 边界条件
+a = mdb.models['Model-1'].rootAssembly
+v1 = a.instances['Frame-1'].vertices
+verts1 = v1.findAt(((0.0, 0.0, 0.0), ), ((10972.8, 0.0, 0.0), ), ((21945.6,
+    0.0, 0.0), ))
+region = a.Set(vertices=verts1, name='Set-BC')
+mdb.models['Model-1'].DisplacementBC(name='BC-1', createStepName='Initial',
+    region=region, u1=SET, u2=SET, ur3=SET, amplitude=UNSET,
+    distributionType=UNIFORM, fieldName='', localCsys=None)
+
+# 创建荷载
+# 屋顶水平荷载
+verts1 = v1.findAt(((0.0, 9144.0, 0.0), ))
+region = regionToolset.Region(vertices=verts1)
+mdb.models['Model-1'].ConcentratedForce(name='Load-1', createStepName='Step-1',
+    region=region, cf1=11120.55, distributionType=UNIFORM, field='',
+    localCsys=None)
+# 1、2层水平荷载
+verts1 = v1.findAt(((0.0, 3048.0, 0.0), ), ((0.0, 6096.0, 0.0), ))
+region = regionToolset.Region(vertices=verts1)
+mdb.models['Model-1'].ConcentratedForce(name='Load-2', createStepName='Step-1',
+    region=region, cf1=22241.1, distributionType=UNIFORM, field='',
+    localCsys=None)
+# 1、2、3层线荷载
+region = a.instances['Frame-1'].sets['Beam']
+mdb.models['Model-1'].LineLoad(name='Load-3', createStepName='Step-1',
+    region=region, comp2=-40.86)
+
+# 创建作业
+mdb.Job(name='Job-1', model='Model-1', description='', type=ANALYSIS,
+    atTime=None, waitMinutes=0, waitHours=0, queue=None, memory=90,
+    memoryUnits=PERCENTAGE, getMemoryFromAnalysis=True,
+    explicitPrecision=SINGLE, nodalOutputPrecision=SINGLE, echoPrint=OFF,
+    modelPrint=OFF, contactPrint=OFF, historyPrint=OFF, userSubroutine='',
+    scratch='', resultsFormat=ODB, multiprocessingMode=DEFAULT, numCpus=1,
+    numGPUs=0)
+
+mdb.jobs['Job-1'].submit(consistencyChecking=OFF)
+mdb.jobs['Job-1'].waitForCompletion()
+
+# ======================== AISC-LRFD Section F2 + H1 后处理 ========================
+# 适用对象：
+# 两跨三层二维钢框架，梁柱均为 W 型钢梁单元
+#
+# 输出文件：
+# 1. section_force_points.csv
+#    所有 Abaqus 梁单元输出点的 N、M、Cb、Mn、InteractionRatio 明细
+#
+# 2. member_strength_results.csv
+#    每根物理构件的最不利 AISC-LRFD 相互作用比
+#
+# 3. strength_summary.csv
+#    全结构最大相互作用比与整体 OK / NG
+#
+# 重要说明：
+# - 当前模型单位：N, mm, MPa
+# - AISC Section F2 强轴弯曲公式需要 Sx, Zx, Iy, J, Cw, h0, ry, rts 等截面参数
+# - 若 CSV 中包含精确 AISC 表格属性，代码会优先读取
+# - 若 CSV 只有 d, tw, bf, tf，代码会用几何近似计算截面属性；这会影响和 AISC 表格的严格一致性
+# ===============================================================================
+
+from odbAccess import openOdb
+import os
+import math
+
+# ------------------------------------------------------------
+# 0. 路径与 ODB
+# ------------------------------------------------------------
+work_dir = r"{{ work_dir }}"
+odb_path = os.path.join(work_dir, 'Job-1.odb')
+odb = openOdb(odb_path)
+
+inst_keys = odb.rootAssembly.instances.keys()
+if 'FRAME-1' in inst_keys:
+    instance_name = 'FRAME-1'
+elif 'Frame-1' in inst_keys:
+    instance_name = 'Frame-1'
+else:
+    instance_name = inst_keys[0]
+
+instance = odb.rootAssembly.instances[instance_name]
+
+# ------------------------------------------------------------
+# 1. 材料与抗力系数
+# ------------------------------------------------------------
+E = 199948.0       # MPa, approximately 29000 ksi
+Fy = 248.21       # MPa, approximately 36 ksi
+
+phi_b = 0.90
+phi_t = 0.90
+phi_c = 0.85
+
+# ------------------------------------------------------------
+# 2. 几何参数
+# ------------------------------------------------------------
+L_span = 10972.8
+H_story = 3048.0
+INCLUDE_DEFLECTION_CONSTRAINTS = False
+BEAM_DEFLECTION_LIMIT_RATIO = 1.0 / 250.0
+STORY_DRIFT_LIMIT_RATIO = 1.0 / 300.0
+
+# ------------------------------------------------------------
+# 3. 15 根物理构件定义
+# ------------------------------------------------------------
+member_lines = {
+    1:  {'type': 'COLUMN', 'start': (0.0,       0.0),       'end': (0.0,       H_story)},
+    2:  {'type': 'COLUMN', 'start': (L_span,    0.0),       'end': (L_span,    H_story)},
+    3:  {'type': 'COLUMN', 'start': (2*L_span,  0.0),       'end': (2*L_span,  H_story)},
+
+    4:  {'type': 'COLUMN', 'start': (0.0,       H_story),   'end': (0.0,       2*H_story)},
+    5:  {'type': 'COLUMN', 'start': (L_span,    H_story),   'end': (L_span,    2*H_story)},
+    6:  {'type': 'COLUMN', 'start': (2*L_span,  H_story),   'end': (2*L_span,  2*H_story)},
+
+    7:  {'type': 'COLUMN', 'start': (0.0,       2*H_story), 'end': (0.0,       3*H_story)},
+    8:  {'type': 'COLUMN', 'start': (L_span,    2*H_story), 'end': (L_span,    3*H_story)},
+    9:  {'type': 'COLUMN', 'start': (2*L_span,  2*H_story), 'end': (2*L_span,  3*H_story)},
+
+    10: {'type': 'BEAM',   'start': (0.0,       H_story),   'end': (L_span,    H_story)},
+    11: {'type': 'BEAM',   'start': (L_span,    H_story),   'end': (2*L_span,  H_story)},
+
+    12: {'type': 'BEAM',   'start': (0.0,       2*H_story), 'end': (L_span,    2*H_story)},
+    13: {'type': 'BEAM',   'start': (L_span,    2*H_story), 'end': (2*L_span,  2*H_story)},
+
+    14: {'type': 'BEAM',   'start': (0.0,       3*H_story), 'end': (L_span,    3*H_story)},
+    15: {'type': 'BEAM',   'start': (L_span,    3*H_story), 'end': (2*L_span,  3*H_story)}
+}
+
+# ------------------------------------------------------------
+# 4. 截面 CSV 读取
+# ------------------------------------------------------------
+section_csv = r"F:\projects\PyChramProjects\benmark_problems\bay2_story_3_frame\abaqus_I_profile_data.csv"
+
+beam_profile_name = "{{ beam_profile }}"
+column_profile_name = "{{ column_profile }}"
+
+IN4_TO_MM4 = 25.4**4
+IN3_TO_MM3 = 25.4**3
+IN2_TO_MM2 = 25.4**2
+IN_TO_MM = 25.4
+
+def normalize_name(s):
+    return s.strip().replace(" ", "").replace("-", "").upper()
+
+def parse_header(line):
+    clean = line.strip().replace('\t', ',')
+    parts = [p.strip() for p in clean.split(',')]
+    lower = [p.lower() for p in parts]
+    return parts, lower
+
+def find_col(header_lower, candidates):
+    for c in candidates:
+        c_low = c.lower()
+        for i in range(len(header_lower)):
+            if header_lower[i] == c_low:
+                return i
+    return None
+
+def safe_float(x):
+    return float(str(x).strip())
+
+def geometry_properties_from_dims(d, tw, bf, tf):
+    # d, tw, bf, tf are in mm
+    h_web = d - 2.0 * tf
+
+    A = 2.0 * bf * tf + h_web * tw
+
+    Ix = 2.0 * (bf * tf**3 / 12.0 + bf * tf * (d/2.0 - tf/2.0)**2) \
+         + tw * h_web**3 / 12.0
+
+    Iy = 2.0 * (tf * bf**3 / 12.0) \
+         + h_web * tw**3 / 12.0
+
+    Sx = Ix / (d / 2.0)
+
+    Zx = 2.0 * (
+        bf * tf * (d/2.0 - tf/2.0)
+        + tw * (d/2.0 - tf) * ((d/2.0 - tf) / 2.0)
+    )
+
+    rx = math.sqrt(Ix / A)
+    ry = math.sqrt(Iy / A)
+
+    # torsional constant J, thin-walled open section approximation
+    J = (2.0 * bf * tf**3 + h_web * tw**3) / 3.0
+
+    # h0 = distance between flange centroids
+    h0 = d - tf
+
+    # warping constant for doubly symmetric I-shape approximation
+    Cw = Iy * h0**2 / 4.0
+
+    rts = math.sqrt(math.sqrt(Iy * Cw) / Sx)
+
+    return {
+        'A': A,
+        'Ix': Ix,
+        'Iy': Iy,
+        'Sx': Sx,
+        'Zx': Zx,
+        'rx': rx,
+        'ry': ry,
+        'J': J,
+        'Cw': Cw,
+        'h0': h0,
+        'rts': rts
+    }
+
+def read_section_from_csv(csv_path, target_name):
+    if not os.path.exists(csv_path):
+        raise Exception("Section CSV not found: " + csv_path)
+
+    target_norm = normalize_name(target_name)
+
+    with open(csv_path, 'r') as f:
+        raw_lines = f.readlines()
+
+    header = None
+    header_lower = None
+    data_start = 0
+
+    for i in range(len(raw_lines)):
+        line = raw_lines[i].strip()
+        if not line or line.startswith('#'):
+            continue
+        if 'Designation' in line or 'designation' in line:
+            header, header_lower = parse_header(line)
+            data_start = i + 1
+            break
+
+    # 如果没有表头，按你的原 CSV 默认列：
+    # Index, Designation, d, tw, bf, tf
+    if header is None:
+        header_lower = []
+
+    # 常见 AISC 表格字段别名
+    idx_name = find_col(header_lower, ['Designation', 'AISC_Manual_Label', 'Section', 'Name'])
+    idx_d    = find_col(header_lower, ['d', 'Depth'])
+    idx_tw   = find_col(header_lower, ['tw', 't_w', 'Web_Thickness'])
+    idx_bf   = find_col(header_lower, ['bf', 'b_f', 'Flange_Width'])
+    idx_tf   = find_col(header_lower, ['tf', 't_f', 'Flange_Thickness'])
+
+    idx_A    = find_col(header_lower, ['A', 'Area'])
+    idx_Ix   = find_col(header_lower, ['Ix', 'Ixx'])
+    idx_Iy   = find_col(header_lower, ['Iy', 'Iyy'])
+    idx_Sx   = find_col(header_lower, ['Sx'])
+    idx_Zx   = find_col(header_lower, ['Zx'])
+    idx_rx   = find_col(header_lower, ['rx'])
+    idx_ry   = find_col(header_lower, ['ry'])
+    idx_J    = find_col(header_lower, ['J'])
+    idx_Cw   = find_col(header_lower, ['Cw'])
+    idx_h0   = find_col(header_lower, ['h0', 'ho'])
+    idx_rts  = find_col(header_lower, ['rts', 'r_ts'])
+
+    for i in range(data_start, len(raw_lines)):
+        line = raw_lines[i].strip()
+        if not line or line.startswith('#'):
+            continue
+
+        clean_line = line.replace('\t', ',')
+        parts = [p.strip() for p in clean_line.split(',') if p.strip()]
+        if len(parts) < 6:
+            parts = line.split()
+
+        if len(parts) < 6:
+            continue
+
+        if idx_name is None:
+            name = parts[1]
+        else:
+            name = parts[idx_name]
+
+        if normalize_name(name) != target_norm:
+            continue
+
+        if idx_d is None:
+            d_in = safe_float(parts[2])
+            tw_in = safe_float(parts[3])
+            bf_in = safe_float(parts[4])
+            tf_in = safe_float(parts[5])
+        else:
+            d_in = safe_float(parts[idx_d])
+            tw_in = safe_float(parts[idx_tw])
+            bf_in = safe_float(parts[idx_bf])
+            tf_in = safe_float(parts[idx_tf])
+
+        d = d_in * IN_TO_MM
+        tw = tw_in * IN_TO_MM
+        bf = bf_in * IN_TO_MM
+        tf = tf_in * IN_TO_MM
+
+        geom = geometry_properties_from_dims(d, tw, bf, tf)
+
+        sec = {
+            'name': name,
+            'd': d,
+            'tw': tw,
+            'bf': bf,
+            'tf': tf,
+            'property_source': 'GEOMETRY_APPROXIMATION'
+        }
+
+        for k in geom.keys():
+            sec[k] = geom[k]
+
+        # 若 CSV 中有精确 AISC 属性，则覆盖几何近似值
+        if idx_A is not None:
+            sec['A'] = safe_float(parts[idx_A]) * IN2_TO_MM2
+            sec['property_source'] = 'CSV_AISC_PROPERTIES_IF_AVAILABLE'
+
+        if idx_Ix is not None:
+            sec['Ix'] = safe_float(parts[idx_Ix]) * IN4_TO_MM4
+            sec['property_source'] = 'CSV_AISC_PROPERTIES_IF_AVAILABLE'
+
+        if idx_Iy is not None:
+            sec['Iy'] = safe_float(parts[idx_Iy]) * IN4_TO_MM4
+            sec['property_source'] = 'CSV_AISC_PROPERTIES_IF_AVAILABLE'
+
+        if idx_Sx is not None:
+            sec['Sx'] = safe_float(parts[idx_Sx]) * IN3_TO_MM3
+            sec['property_source'] = 'CSV_AISC_PROPERTIES_IF_AVAILABLE'
+
+        if idx_Zx is not None:
+            sec['Zx'] = safe_float(parts[idx_Zx]) * IN3_TO_MM3
+            sec['property_source'] = 'CSV_AISC_PROPERTIES_IF_AVAILABLE'
+
+        if idx_rx is not None:
+            sec['rx'] = safe_float(parts[idx_rx]) * IN_TO_MM
+            sec['property_source'] = 'CSV_AISC_PROPERTIES_IF_AVAILABLE'
+
+        if idx_ry is not None:
+            sec['ry'] = safe_float(parts[idx_ry]) * IN_TO_MM
+            sec['property_source'] = 'CSV_AISC_PROPERTIES_IF_AVAILABLE'
+
+        if idx_J is not None:
+            sec['J'] = safe_float(parts[idx_J]) * IN4_TO_MM4
+            sec['property_source'] = 'CSV_AISC_PROPERTIES_IF_AVAILABLE'
+
+        if idx_Cw is not None:
+            # AISC Cw 通常单位 in^6
+            sec['Cw'] = safe_float(parts[idx_Cw]) * (25.4**6)
+            sec['property_source'] = 'CSV_AISC_PROPERTIES_IF_AVAILABLE'
+
+        if idx_h0 is not None:
+            sec['h0'] = safe_float(parts[idx_h0]) * IN_TO_MM
+            sec['property_source'] = 'CSV_AISC_PROPERTIES_IF_AVAILABLE'
+
+        if idx_rts is not None:
+            sec['rts'] = safe_float(parts[idx_rts]) * IN_TO_MM
+            sec['property_source'] = 'CSV_AISC_PROPERTIES_IF_AVAILABLE'
+        else:
+            sec['rts'] = math.sqrt(math.sqrt(sec['Iy'] * sec['Cw']) / sec['Sx'])
+
+        return sec
+
+    raise Exception("Section not found in CSV: " + target_name)
+
+beam_sec = read_section_from_csv(section_csv, beam_profile_name)
+column_sec = read_section_from_csv(section_csv, column_profile_name)
+
+# ------------------------------------------------------------
+# 5. 基础几何函数
+# ------------------------------------------------------------
+def dist(p1, p2):
+    return math.sqrt((p1[0] - p2[0])**2 + (p1[1] - p2[1])**2)
+
+def point_on_segment(p, a, b, tol=1.0e-3):
+    return abs(dist(a, p) + dist(p, b) - dist(a, b)) <= tol
+
+def elem_midpoint(elem, nodes_dict):
+    n1 = elem.connectivity[0]
+    n2 = elem.connectivity[1]
+    c1 = nodes_dict[n1]
+    c2 = nodes_dict[n2]
+    return ((c1[0] + c2[0]) / 2.0, (c1[1] + c2[1]) / 2.0)
+
+def member_length(member_id):
+    a = member_lines[member_id]['start']
+    b = member_lines[member_id]['end']
+    return dist(a, b)
+
+def projection_xi(p, a, b):
+    vx = b[0] - a[0]
+    vy = b[1] - a[1]
+    wx = p[0] - a[0]
+    wy = p[1] - a[1]
+    ll = vx*vx + vy*vy
+    if ll <= 0.0:
+        return 0.0
+    xi = (wx*vx + wy*vy) / ll
+    if xi < 0.0:
+        xi = 0.0
+    if xi > 1.0:
+        xi = 1.0
+    return xi
+
+def same_point(p1, p2, tol=1.0e-3):
+    return dist(p1, p2) <= tol
+
+# ------------------------------------------------------------
+# 6. 节点与单元归属
+# ------------------------------------------------------------
+nodes = {}
+for node in instance.nodes:
+    nodes[node.label] = node.coordinates[:2]
+
+elem_to_member = {}
+elem_mid_xi = {}
+
+for elem in instance.elements:
+    if len(elem.connectivity) < 2:
+        continue
+
+    n1 = elem.connectivity[0]
+    n2 = elem.connectivity[1]
+
+    if n1 not in nodes or n2 not in nodes:
+        continue
+
+    c1 = nodes[n1]
+    c2 = nodes[n2]
+    mid = elem_midpoint(elem, nodes)
+
+    found_member = None
+    found_xi = 0.0
+
+    for mid_id, info in member_lines.items():
+        a = info['start']
+        b = info['end']
+
+        if point_on_segment(c1, a, b) and point_on_segment(c2, a, b) and point_on_segment(mid, a, b):
+            found_member = mid_id
+            found_xi = projection_xi(mid, a, b)
+            break
+
+    if found_member is not None:
+        elem_to_member[elem.label] = found_member
+        elem_mid_xi[elem.label] = found_xi
+
+# ------------------------------------------------------------
+# 7. 柱有效长度系数 K
+# ------------------------------------------------------------
+def connected_members_at_node(node_pt):
+    ids = []
+    for mid_id, info in member_lines.items():
+        if same_point(node_pt, info['start']) or same_point(node_pt, info['end']):
+            ids.append(mid_id)
+    return ids
+
+def G_at_node(node_pt):
+    # 固结柱脚近似 G = 0
+    if abs(node_pt[1]) <= 1.0e-6:
+        return 0.0
+
+    connected = connected_members_at_node(node_pt)
+
+    sum_col = 0.0
+    sum_beam = 0.0
+
+    for mid_id in connected:
+        info = member_lines[mid_id]
+        L = member_length(mid_id)
+
+        if info['type'] == 'COLUMN':
+            sum_col += column_sec['Ix'] / L
+        else:
+            sum_beam += beam_sec['Ix'] / L
+
+    if sum_beam <= 1.0e-12:
+        return 10.0
+
+    return sum_col / sum_beam
+
+def K_sway(GA, GB):
+    numerator = 1.6 * GA * GB + 4.0 * (GA + GB) + 7.5
+    denominator = GA + GB + 7.5
+    K = math.sqrt(numerator / denominator)
+    if K < 1.0:
+        K = 1.0
+    return K
+
+member_Kx = {}
+member_Ky = {}
+
+for mid_id, info in member_lines.items():
+    if info['type'] == 'COLUMN':
+        GA = G_at_node(info['start'])
+        GB = G_at_node(info['end'])
+        member_Kx[mid_id] = K_sway(GA, GB)
+        member_Ky[mid_id] = 1.0
+    else:
+        member_Kx[mid_id] = 1.0
+        member_Ky[mid_id] = 1.0
+
+# ------------------------------------------------------------
+# 8. 压杆承载力
+# ------------------------------------------------------------
+def Fcr_from_slenderness(KL_over_r):
+    if KL_over_r <= 1.0e-12:
+        return Fy
+
+    Fe = math.pi**2 * E / (KL_over_r**2)
+    limit = 4.71 * math.sqrt(E / Fy)
+
+    if KL_over_r <= limit:
+        Fcr = (0.658 ** (Fy / Fe)) * Fy
+    else:
+        Fcr = 0.877 * Fe
+
+    return Fcr
+
+def axial_capacity(member_id):
+    info = member_lines[member_id]
+    sec = beam_sec if info['type'] == 'BEAM' else column_sec
+
+    L = member_length(member_id)
+    Kx = member_Kx[member_id]
+    Ky = member_Ky[member_id]
+
+    A = sec['A']
+    rx = sec['rx']
+    ry = sec['ry']
+
+    if info['type'] == 'BEAM':
+        # 梁：强轴平面内长度取整跨，弱轴侧向支撑长度取 L/6
+        Lx = L
+        Ly = L / 6.0
+    else:
+        # 柱：按论文，柱沿层高未支撑
+        Lx = L
+        Ly = L
+
+    KLr_x = Kx * Lx / rx
+    KLr_y = Ky * Ly / ry
+
+    Fcr_x = Fcr_from_slenderness(KLr_x)
+    Fcr_y = Fcr_from_slenderness(KLr_y)
+
+    Fcr = min(Fcr_x, Fcr_y)
+
+    Pn_tension = A * Fy
+    Pn_compression = A * Fcr
+
+    return {
+        'Pn_tension': Pn_tension,
+        'Pn_compression': Pn_compression,
+        'KLr_x': KLr_x,
+        'KLr_y': KLr_y,
+        'Fcr_x': Fcr_x,
+        'Fcr_y': Fcr_y
+    }
+
+member_axial_capacity = {}
+for mid_id in member_lines.keys():
+    member_axial_capacity[mid_id] = axial_capacity(mid_id)
+
+# ------------------------------------------------------------
+# 8.1. 用钢量统计
+# ------------------------------------------------------------
+STEEL_DENSITY_KG_PER_MM3 = 7.85e-6
+GRAVITY_MM_UNIT = 9.80665
+LB_TO_KG = 0.45359237
+FT_TO_MM = 304.8
+
+def member_section(member_id):
+    info = member_lines[member_id]
+    return beam_sec if info['type'] == 'BEAM' else column_sec
+
+def nominal_mass_per_mm_from_name(name):
+    try:
+        return float(str(name).split('x')[-1]) * LB_TO_KG / FT_TO_MM
+    except:
+        try:
+            return float(str(name).split('X')[-1]) * LB_TO_KG / FT_TO_MM
+        except:
+            return None
+
+def steel_quantity(member_id):
+    sec = member_section(member_id)
+    info = member_lines[member_id]
+    sec_name = beam_profile_name if info['type'] == 'BEAM' else column_profile_name
+    area = sec['A']
+    length = member_length(member_id)
+    volume = area * length
+    nominal_mass_per_mm = nominal_mass_per_mm_from_name(sec_name)
+    if nominal_mass_per_mm is None:
+        mass = volume * STEEL_DENSITY_KG_PER_MM3
+        mass_source = 'GEOMETRY_AREA_DENSITY'
+    else:
+        mass = nominal_mass_per_mm * length
+        mass_source = 'NOMINAL_WEIGHT_FROM_DESIGNATION'
+    weight = mass * GRAVITY_MM_UNIT
+
+    return {
+        'Area_mm2': area,
+        'Volume_mm3': volume,
+        'Mass_kg': mass,
+        'Weight_N': weight,
+        'MassSource': mass_source
+    }
+
+member_steel_quantity = {}
+total_steel_mass_kg = 0.0
+total_steel_weight_N = 0.0
+
+for mid_id in member_lines.keys():
+    q = steel_quantity(mid_id)
+    member_steel_quantity[mid_id] = q
+    total_steel_mass_kg += q['Mass_kg']
+    total_steel_weight_N += q['Weight_N']
+
+# ------------------------------------------------------------
+# 9. 读取最后一帧 SF 和 SM
+# ------------------------------------------------------------
+step_keys = list(odb.steps.keys())
+last_step = odb.steps[step_keys[-1]]
+frame = last_step.frames[-1]
+
+if 'SF' not in frame.fieldOutputs.keys():
+    raise Exception("Field output SF not found. Please request SF in field output.")
+
+if 'SM' not in frame.fieldOutputs.keys():
+    raise Exception("Field output SM not found. Please request SM in field output.")
+
+sf_field = frame.fieldOutputs['SF'].getSubset(region=instance)
+sm_field = frame.fieldOutputs['SM'].getSubset(region=instance)
+if 'U' in frame.fieldOutputs.keys():
+    u_field = frame.fieldOutputs['U'].getSubset(region=instance)
+else:
+    print("Warning: Field output U not found. Deflection ratios will be written as 0.0.")
+    u_field = None
+
+sf_labels = sf_field.componentLabels
+sm_labels = sm_field.componentLabels
+
+def get_section_id(val):
+    ip = 0
+    sp = 'NA'
+
+    try:
+        ip = val.integrationPoint
+    except:
+        ip = 0
+
+    try:
+        sp = str(val.sectionPoint.number)
+    except:
+        try:
+            sp = str(val.sectionPoint)
+        except:
+            sp = 'NA'
+
+    return (val.elementLabel, ip, sp)
+
+def get_data_component(data, labels, preferred_label, default_index):
+    try:
+        values = data
+        n = len(values)
+    except:
+        values = (data,)
+        n = 1
+
+    idx = default_index
+    for i in range(len(labels)):
+        if labels[i] == preferred_label:
+            idx = i
+            break
+
+    if idx >= n:
+        idx = 0
+
+    return values[idx]
+
+def get_max_abs_component(data):
+    try:
+        values = data
+        n = len(values)
+    except:
+        values = (data,)
+        n = 1
+
+    max_v = values[0]
+    for v in values:
+        if abs(v) > abs(max_v):
+            max_v = v
+
+    return max_v
+
+sf_map = {}
+for val in sf_field.values:
+    elabel = val.elementLabel
+    if elabel not in elem_to_member:
+        continue
+
+    key = get_section_id(val)
+    N = get_data_component(val.data, sf_labels, 'SF1', 0)
+    sf_map[key] = N
+
+sm_map = {}
+for val in sm_field.values:
+    elabel = val.elementLabel
+    if elabel not in elem_to_member:
+        continue
+
+    key = get_section_id(val)
+    M = get_max_abs_component(val.data)
+    sm_map[key] = M
+
+u_map = {}
+if u_field is not None:
+    for val in u_field.values:
+        try:
+            nlabel = val.nodeLabel
+        except:
+            continue
+
+        try:
+            u1 = val.data[0]
+            u2 = val.data[1]
+        except:
+            u1 = 0.0
+            u2 = 0.0
+
+        u_map[nlabel] = (u1, u2)
+
+member_node_labels = {}
+for mid_id in member_lines.keys():
+    member_node_labels[mid_id] = set()
+
+for elem in instance.elements:
+    if elem.label not in elem_to_member:
+        continue
+    mid_id = elem_to_member[elem.label]
+    for nlabel in elem.connectivity:
+        if nlabel in nodes:
+            member_node_labels[mid_id].add(nlabel)
+
+def closest_node_label(pt):
+    best_label = None
+    best_dist = None
+    for nlabel, coord in nodes.items():
+        d = dist(coord, pt)
+        if best_dist is None or d < best_dist:
+            best_dist = d
+            best_label = nlabel
+    return best_label
+
+def nodal_u(nlabel):
+    if nlabel in u_map:
+        return u_map[nlabel]
+    return (0.0, 0.0)
+
+def member_deflection_result(member_id):
+    info = member_lines[member_id]
+    a = info['start']
+    b = info['end']
+    L = member_length(member_id)
+    start_label = closest_node_label(a)
+    end_label = closest_node_label(b)
+    u_start = nodal_u(start_label)
+    u_end = nodal_u(end_label)
+
+    if info['type'] == 'BEAM':
+        max_rel = 0.0
+        for nlabel in member_node_labels[member_id]:
+            coord = nodes[nlabel]
+            xi = projection_xi(coord, a, b)
+            u = nodal_u(nlabel)
+            chord_u2 = (1.0 - xi) * u_start[1] + xi * u_end[1]
+            rel = abs(u[1] - chord_u2)
+            if rel > max_rel:
+                max_rel = rel
+        limit = L * BEAM_DEFLECTION_LIMIT_RATIO
+        if limit <= 0.0:
+            ratio = 0.0
+        else:
+            ratio = max_rel / limit
+        return {
+            'Deflection_mm': max_rel,
+            'DeflectionLimit_mm': limit,
+            'DeflectionRatio': ratio
+        }
+
+    drift = abs(u_end[0] - u_start[0])
+    limit = L * STORY_DRIFT_LIMIT_RATIO
+    if limit <= 0.0:
+        ratio = 0.0
+    else:
+        ratio = drift / limit
+    return {
+        'Deflection_mm': drift,
+        'DeflectionLimit_mm': limit,
+        'DeflectionRatio': ratio
+    }
+
+member_deflection = {}
+for mid_id in member_lines.keys():
+    member_deflection[mid_id] = member_deflection_result(mid_id)
+
+# ------------------------------------------------------------
+# 10. 先整理所有输出点记录
+# ------------------------------------------------------------
+raw_points = []
+
+for key in sf_map.keys():
+    if key not in sm_map:
+        continue
+
+    elabel = key[0]
+    if elabel not in elem_to_member:
+        continue
+
+    mid_id = elem_to_member[elabel]
+    xi = elem_mid_xi.get(elabel, 0.0)
+
+    raw_points.append({
+        'key': key,
+        'Member_ID': mid_id,
+        'Element_Label': elabel,
+        'IntegrationPoint': key[1],
+        'SectionPoint': key[2],
+        'Xi': xi,
+        'N': sf_map[key],
+        'M': sm_map[key]
+    })
+
+# ------------------------------------------------------------
+# 11. AISC Section F2：Cb 计算
+# ------------------------------------------------------------
+def interpolate_abs_moment(samples, xi_query):
+    # samples: list of (xi, absM)
+    if len(samples) == 0:
+        return 0.0
+
+    samples_sorted = sorted(samples, key=lambda x: x[0])
+
+    if xi_query <= samples_sorted[0][0]:
+        return samples_sorted[0][1]
+
+    if xi_query >= samples_sorted[-1][0]:
+        return samples_sorted[-1][1]
+
+    for i in range(len(samples_sorted) - 1):
+        x1 = samples_sorted[i][0]
+        m1 = samples_sorted[i][1]
+        x2 = samples_sorted[i+1][0]
+        m2 = samples_sorted[i+1][1]
+
+        if x1 <= xi_query <= x2:
+            if abs(x2 - x1) <= 1.0e-12:
+                return max(m1, m2)
+            t = (xi_query - x1) / (x2 - x1)
+            return m1 + t * (m2 - m1)
+
+    return samples_sorted[-1][1]
+
+def Cb_from_moment_samples(samples):
+    # AISC Cb = 12.5 Mmax / (2.5 Mmax + 3 Ma + 4 Mb + 3 Mc)
+    # Ma, Mb, Mc are absolute moments at quarter points of unbraced segment
+    if len(samples) == 0:
+        return 1.0
+
+    Mmax = 0.0
+    for xi, m in samples:
+        if abs(m) > Mmax:
+            Mmax = abs(m)
+
+    if Mmax <= 1.0e-12:
+        return 1.0
+
+    Ma = interpolate_abs_moment(samples, 0.25)
+    Mb = interpolate_abs_moment(samples, 0.50)
+    Mc = interpolate_abs_moment(samples, 0.75)
+
+    denom = 2.5 * Mmax + 3.0 * Ma + 4.0 * Mb + 3.0 * Mc
+    if denom <= 1.0e-12:
+        return 1.0
+
+    Cb = 12.5 * Mmax / denom
+
+    # 常用限制，避免异常数值导致非物理放大
+    if Cb < 1.0:
+        Cb = 1.0
+
+    return Cb
+
+def beam_segment_count(member_id):
+    info = member_lines[member_id]
+
+    if info['type'] == 'BEAM':
+        # 论文中梁的无侧向支撑长度为跨度的 1/6
+        return 6
+    else:
+        # 柱全长无侧向支撑
+        return 1
+
+def segment_index_from_xi(member_id, xi):
+    nseg = beam_segment_count(member_id)
+
+    idx = int(math.floor(xi * nseg))
+    if idx < 0:
+        idx = 0
+    if idx >= nseg:
+        idx = nseg - 1
+
+    return idx
+
+def local_segment_xi(member_id, xi):
+    nseg = beam_segment_count(member_id)
+    idx = segment_index_from_xi(member_id, xi)
+
+    x0 = float(idx) / float(nseg)
+    x1 = float(idx + 1) / float(nseg)
+
+    if abs(x1 - x0) <= 1.0e-12:
+        return 0.0
+
+    local_xi = (xi - x0) / (x1 - x0)
+
+    if local_xi < 0.0:
+        local_xi = 0.0
+    if local_xi > 1.0:
+        local_xi = 1.0
+
+    return local_xi
+
+def unbraced_length(member_id):
+    L = member_length(member_id)
+    nseg = beam_segment_count(member_id)
+    return L / float(nseg)
+
+# 为每个 member 的每个 unbraced segment 收集弯矩样本
+segment_samples = {}
+
+for mid_id in member_lines.keys():
+    nseg = beam_segment_count(mid_id)
+    for sidx in range(nseg):
+        segment_samples[(mid_id, sidx)] = []
+
+for r in raw_points:
+    mid_id = r['Member_ID']
+    xi = r['Xi']
+    sidx = segment_index_from_xi(mid_id, xi)
+    local_xi = local_segment_xi(mid_id, xi)
+    segment_samples[(mid_id, sidx)].append((local_xi, abs(r['M'])))
+
+segment_Cb = {}
+
+for key in segment_samples.keys():
+    segment_Cb[key] = Cb_from_moment_samples(segment_samples[key])
+
+# ------------------------------------------------------------
+# 12. AISC-LRFD Section F2 弯曲承载力
+# ------------------------------------------------------------
+def Mn_major_axis_F2(sec, Lb, Cb):
+    # Doubly symmetric compact I-shaped member bent about major axis
+    # Units:
+    # E, Fy: MPa = N/mm2
+    # Sx, Zx: mm3
+    # J: mm4
+    # h0: mm
+    # rts: mm
+    #
+    # Returns Mn in N*mm
+
+    Sx = sec['Sx']
+    Zx = sec['Zx']
+    ry = sec['ry']
+    J = sec['J']
+    h0 = sec['h0']
+    rts = sec['rts']
+
+    Mp = Fy * Zx
+
+    # Section F2 limit: Mn shall not exceed Mp
+    if Mp <= 0.0:
+        return {
+            'Mn': 0.0,
+            'Mp': 0.0,
+            'Lp': 0.0,
+            'Lr': 0.0,
+            'Fcr_LTB': 0.0,
+            'LimitState': 'INVALID_SECTION'
+        }
+
+    Lp = 1.76 * ry * math.sqrt(E / Fy)
+
+    c = 1.0
+
+    term1 = J * c / (Sx * h0)
+    term2 = math.sqrt(term1**2 + 6.76 * (0.7 * Fy / E)**2)
+
+    Lr = 1.95 * rts * E / (0.7 * Fy) * math.sqrt(term1 + term2)
+
+    if Lb <= Lp:
+        Mn = Mp
+        limit_state = 'F2_YIELDING_Lb_LE_Lp'
+        Fcr_LTB = 0.0
+
+    elif Lb <= Lr:
+        Mn = Cb * (Mp - (Mp - 0.7 * Fy * Sx) * ((Lb - Lp) / (Lr - Lp)))
+        if Mn > Mp:
+            Mn = Mp
+        limit_state = 'F2_INELASTIC_LTB_Lp_LT_Lb_LE_Lr'
+        Fcr_LTB = 0.0
+
+    else:
+        lambda_b = Lb / rts
+
+        Fcr_LTB = (Cb * math.pi**2 * E / (lambda_b**2)) * \
+                  math.sqrt(1.0 + 0.078 * term1 * (lambda_b**2))
+
+        Mn = Fcr_LTB * Sx
+        if Mn > Mp:
+            Mn = Mp
+
+        limit_state = 'F2_ELASTIC_LTB_Lb_GT_Lr'
+
+    return {
+        'Mn': Mn,
+        'Mp': Mp,
+        'Lp': Lp,
+        'Lr': Lr,
+        'Fcr_LTB': Fcr_LTB,
+        'LimitState': limit_state
+    }
+
+# 为每个 member-segment 计算 Mn
+segment_flexural_capacity = {}
+
+for mid_id in member_lines.keys():
+    sec = beam_sec if member_lines[mid_id]['type'] == 'BEAM' else column_sec
+    Lb = unbraced_length(mid_id)
+    nseg = beam_segment_count(mid_id)
+
+    for sidx in range(nseg):
+        Cb = segment_Cb[(mid_id, sidx)]
+        cap = Mn_major_axis_F2(sec, Lb, Cb)
+        cap['Cb'] = Cb
+        cap['Lb'] = Lb
+        segment_flexural_capacity[(mid_id, sidx)] = cap
+
+# ------------------------------------------------------------
+# 13. AISC-LRFD H1 相互作用公式
+# ------------------------------------------------------------
+def interaction_ratio(member_id, segment_id, N, M):
+    axial_cap = member_axial_capacity[member_id]
+    flex_cap = segment_flexural_capacity[(member_id, segment_id)]
+
+    Pu = abs(N)
+    Mu = abs(M)
+
+    # Abaqus SF1 通常拉力为正、压力为负
+    # 若你的模型输出符号相反，需要修改这里
+    is_compression = (N < 0.0)
+
+    if is_compression:
+        Pn = axial_cap['Pn_compression']
+        phi_p = phi_c
+        axial_state = 'COMPRESSION'
+    else:
+        Pn = axial_cap['Pn_tension']
+        phi_p = phi_t
+        axial_state = 'TENSION'
+
+    Mn = flex_cap['Mn']
+
+    if Pn <= 0.0 or Mn <= 0.0:
+        return None
+
+    axial_ratio = Pu / (phi_p * Pn)
+
+    if axial_ratio < 0.2:
+        ratio = Pu / (2.0 * phi_p * Pn) + Mu / (phi_b * Mn)
+        formula = 'H1_LOW_AXIAL_PU_OVER_PHIPN_LT_0.2'
+    else:
+        ratio = Pu / (phi_p * Pn) + (8.0 / 9.0) * Mu / (phi_b * Mn)
+        formula = 'H1_HIGH_AXIAL_PU_OVER_PHIPN_GE_0.2'
+
+    return {
+        'ratio': ratio,
+        'Pu': Pu,
+        'Mu': Mu,
+        'Pn': Pn,
+        'Mn': Mn,
+        'phi_p': phi_p,
+        'axial_ratio': axial_ratio,
+        'axial_state': axial_state,
+        'formula': formula
+    }
+
+# ------------------------------------------------------------
+# 14. 对所有输出点计算验算比
+# ------------------------------------------------------------
+point_results = []
+member_worst = {}
+
+for mid_id in member_lines.keys():
+    member_worst[mid_id] = None
+
+for r in raw_points:
+    mid_id = r['Member_ID']
+    xi = r['Xi']
+    sidx = segment_index_from_xi(mid_id, xi)
+
+    ir = interaction_ratio(mid_id, sidx, r['N'], r['M'])
+    if ir is None:
+        continue
+
+    info = member_lines[mid_id]
+    sec_name = beam_profile_name if info['type'] == 'BEAM' else column_profile_name
+    axial_cap = member_axial_capacity[mid_id]
+    flex_cap = segment_flexural_capacity[(mid_id, sidx)]
+
+    row = {
+        'Member_ID': mid_id,
+        'Member_Type': info['type'],
+        'Profile': sec_name,
+        'PropertySource': beam_sec['property_source'] if info['type'] == 'BEAM' else column_sec['property_source'],
+        'Element_Label': r['Element_Label'],
+        'IntegrationPoint': r['IntegrationPoint'],
+        'SectionPoint': r['SectionPoint'],
+        'Element_Mid_Xi': xi,
+        'Segment_ID': sidx + 1,
+        'Segment_Local_Xi': local_segment_xi(mid_id, xi),
+        'N': r['N'],
+        'M': r['M'],
+        'Pu': ir['Pu'],
+        'Mu': ir['Mu'],
+        'Pn': ir['Pn'],
+        'Mn': ir['Mn'],
+        'Mp': flex_cap['Mp'],
+        'PhiP': ir['phi_p'],
+        'PhiB': phi_b,
+        'AxialRatio': ir['axial_ratio'],
+        'InteractionRatio': ir['ratio'],
+        'AxialState': ir['axial_state'],
+        'Formula': ir['formula'],
+        'Kx': member_Kx[mid_id],
+        'Ky': member_Ky[mid_id],
+        'KLr_x': axial_cap['KLr_x'],
+        'KLr_y': axial_cap['KLr_y'],
+        'Fcr_x': axial_cap['Fcr_x'],
+        'Fcr_y': axial_cap['Fcr_y'],
+        'Lb': flex_cap['Lb'],
+        'Cb': flex_cap['Cb'],
+        'Lp': flex_cap['Lp'],
+        'Lr': flex_cap['Lr'],
+        'Fcr_LTB': flex_cap['Fcr_LTB'],
+        'F2_LimitState': flex_cap['LimitState']
+    }
+
+    point_results.append(row)
+
+    if member_worst[mid_id] is None or row['InteractionRatio'] > member_worst[mid_id]['InteractionRatio']:
+        member_worst[mid_id] = row
+
+# ------------------------------------------------------------
+# 15. 输出所有点详细结果
+# ------------------------------------------------------------
+point_csv = os.path.join(work_dir, 'section_force_points.csv')
+
+with open(point_csv, 'w') as f:
+    f.write(
+        "Member_ID,Member_Type,Profile,PropertySource,Element_Label,IntegrationPoint,SectionPoint,"
+        "Element_Mid_Xi,Segment_ID,Segment_Local_Xi,"
+        "N_N,M_Nmm,Pu_N,Mu_Nmm,Pn_N,Mn_Nmm,Mp_Nmm,PhiP,PhiB,"
+        "AxialRatio,InteractionRatio,AxialState,Formula,"
+        "Kx,Ky,KLr_x,KLr_y,Fcr_x_MPa,Fcr_y_MPa,"
+        "Lb_mm,Cb,Lp_mm,Lr_mm,Fcr_LTB_MPa,F2_LimitState\n"
+    )
+
+    for r in point_results:
+        f.write(
+            "%d,%s,%s,%s,%d,%s,%s,%.6f,%d,%.6f,"
+            "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.3f,%.3f,"
+            "%.6f,%.6f,%s,%s,"
+            "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
+            "%.6f,%.6f,%.6f,%.6f,%.6f,%s\n" %
+            (
+                r['Member_ID'],
+                r['Member_Type'],
+                r['Profile'],
+                r['PropertySource'],
+                r['Element_Label'],
+                str(r['IntegrationPoint']),
+                str(r['SectionPoint']),
+                r['Element_Mid_Xi'],
+                r['Segment_ID'],
+                r['Segment_Local_Xi'],
+                r['N'],
+                r['M'],
+                r['Pu'],
+                r['Mu'],
+                r['Pn'],
+                r['Mn'],
+                r['Mp'],
+                r['PhiP'],
+                r['PhiB'],
+                r['AxialRatio'],
+                r['InteractionRatio'],
+                r['AxialState'],
+                r['Formula'],
+                r['Kx'],
+                r['Ky'],
+                r['KLr_x'],
+                r['KLr_y'],
+                r['Fcr_x'],
+                r['Fcr_y'],
+                r['Lb'],
+                r['Cb'],
+                r['Lp'],
+                r['Lr'],
+                r['Fcr_LTB'],
+                r['F2_LimitState']
+            )
+        )
+
+# ------------------------------------------------------------
+# 16. 输出每根构件最不利结果
+# ------------------------------------------------------------
+member_csv = os.path.join(work_dir, 'member_strength_results.csv')
+
+with open(member_csv, 'w') as f:
+    f.write(
+        "Member_ID,Member_Type,Profile,PropertySource,MassSource,Length_mm,Kx,Ky,"
+        "Area_mm2,Volume_mm3,Mass_kg,Weight_N,"
+        "Total_Steel_Mass_kg,Total_Steel_Weight_N,"
+        "Worst_Element,Element_Mid_Xi,Segment_ID,Segment_Local_Xi,"
+        "N_at_worst_N,M_at_worst_Nmm,Pu_N,Mu_Nmm,Pn_N,Mn_Nmm,Mp_Nmm,"
+        "AxialRatio,Worst_InteractionRatio,AxialState,Formula,"
+        "Lb_mm,Cb,Lp_mm,Lr_mm,F2_LimitState,"
+        "Deflection_mm,DeflectionLimit_mm,DeflectionRatio,Status\n"
+    )
+
+    ids = list(member_lines.keys())
+    ids.sort()
+
+    for mid_id in ids:
+        info = member_lines[mid_id]
+        sec_name = beam_profile_name if info['type'] == 'BEAM' else column_profile_name
+        prop_src = beam_sec['property_source'] if info['type'] == 'BEAM' else column_sec['property_source']
+        L = member_length(mid_id)
+        steel_q = member_steel_quantity[mid_id]
+
+        r = member_worst[mid_id]
+
+        if r is None:
+            f.write(
+                "%d,%s,%s,%s,%s,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,NA,NA,NA,NA,"
+                "NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NO_RESULT\n" %
+                (
+                    mid_id,
+                    info['type'],
+                    sec_name,
+                    prop_src,
+                    steel_q['MassSource'],
+                    L,
+                    member_Kx[mid_id],
+                    member_Ky[mid_id],
+                    steel_q['Area_mm2'],
+                    steel_q['Volume_mm3'],
+                    steel_q['Mass_kg'],
+                    steel_q['Weight_N'],
+                    total_steel_mass_kg,
+                    total_steel_weight_N
+                )
+            )
+            continue
+
+        d = member_deflection[mid_id]
+        status = 'OK'
+        if r['InteractionRatio'] > 1.0 or (INCLUDE_DEFLECTION_CONSTRAINTS and d['DeflectionRatio'] > 1.0):
+            status = 'NG'
+
+        f.write(
+            "%d,%s,%s,%s,%s,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
+            "%d,%.6f,%d,%.6f,"
+            "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
+            "%.6f,%.6f,%s,%s,"
+            "%.6f,%.6f,%.6f,%.6f,%s,%.6f,%.6f,%.6f,%s\n" %
+            (
+                mid_id,
+                info['type'],
+                sec_name,
+                prop_src,
+                steel_q['MassSource'],
+                L,
+                r['Kx'],
+                r['Ky'],
+                steel_q['Area_mm2'],
+                steel_q['Volume_mm3'],
+                steel_q['Mass_kg'],
+                steel_q['Weight_N'],
+                total_steel_mass_kg,
+                total_steel_weight_N,
+                r['Element_Label'],
+                r['Element_Mid_Xi'],
+                r['Segment_ID'],
+                r['Segment_Local_Xi'],
+                r['N'],
+                r['M'],
+                r['Pu'],
+                r['Mu'],
+                r['Pn'],
+                r['Mn'],
+                r['Mp'],
+                r['AxialRatio'],
+                r['InteractionRatio'],
+                r['AxialState'],
+                r['Formula'],
+                r['Lb'],
+                r['Cb'],
+                r['Lp'],
+                r['Lr'],
+                r['F2_LimitState'],
+                d['Deflection_mm'],
+                d['DeflectionLimit_mm'],
+                d['DeflectionRatio'],
+                status
+            )
+        )
+
+# ------------------------------------------------------------
+# 17. 输出整体摘要
+# ------------------------------------------------------------
+global_max_ratio = -1.0
+global_member = None
+global_max_deflection_ratio = -1.0
+global_deflection_member = None
+
+for mid_id, r in member_worst.items():
+    if r is None:
+        continue
+    if r['InteractionRatio'] > global_max_ratio:
+        global_max_ratio = r['InteractionRatio']
+        global_member = mid_id
+
+for mid_id, d in member_deflection.items():
+    if d['DeflectionRatio'] > global_max_deflection_ratio:
+        global_max_deflection_ratio = d['DeflectionRatio']
+        global_deflection_member = mid_id
+
+summary_csv = os.path.join(work_dir, 'strength_summary.csv')
+
+with open(summary_csv, 'w') as f:
+    f.write(
+        "Global_Max_Member,Global_Max_InteractionRatio,"
+        "Global_Max_Deflection_Member,Global_Max_DeflectionRatio,"
+        "Global_Max_Ratio,Status,"
+        "Total_Steel_Mass_kg,Total_Steel_Weight_N\n"
+    )
+    if global_member is None:
+        f.write(
+            "NA,NA,NA,NA,NA,NO_RESULT,%.6f,%.6f\n" %
+            (total_steel_mass_kg, total_steel_weight_N)
+        )
+    else:
+        global_max_combined_ratio = global_max_ratio
+        if INCLUDE_DEFLECTION_CONSTRAINTS and global_max_deflection_ratio > global_max_combined_ratio:
+            global_max_combined_ratio = global_max_deflection_ratio
+        status = 'OK'
+        if global_max_combined_ratio > 1.0:
+            status = 'NG'
+        f.write(
+            "%d,%.6f,%d,%.6f,%.6f,%s,%.6f,%.6f\n" %
+            (
+                global_member,
+                global_max_ratio,
+                global_deflection_member,
+                global_max_deflection_ratio,
+                global_max_combined_ratio,
+                status,
+                total_steel_mass_kg,
+                total_steel_weight_N
+            )
+        )
+
+odb.close()
+
+print("AISC-LRFD Section F2 + H1 postprocess finished.")
+print("Point results: " + point_csv)
+print("Member worst results: " + member_csv)
+print("Summary: " + summary_csv)
+# ===============================================================================
